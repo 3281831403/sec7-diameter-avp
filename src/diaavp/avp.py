@@ -26,34 +26,48 @@ _ERROR = "invalid diameter avp"
 
 
 def _pad(length):
+    """Zero bytes needed to round ``length`` up to a four byte boundary."""
     return (-length) % 4
 
 
 def encode_avp(code, value, vendor_id=None, mandatory=True, protected=False):
-    """Frame one AVP with zero padding to a four byte boundary."""
+    """Frame one AVP with zero padding to a four byte boundary.
+
+    The length field counts the header and the value but never the padding;
+    a vendor id is present exactly when ``vendor_id`` is not ``None``.
+    """
     number = int(code)
     if not 0 <= number <= 0xFFFFFFFF:
         raise ValueError(_ERROR)
     payload = bytes(value)
     flags = 0
-    if vendor_id:
+    vendor = 0
+    if vendor_id is not None:
+        vendor = int(vendor_id)
+        if not 0 <= vendor <= 0xFFFFFFFF:
+            raise ValueError(_ERROR)
         flags |= FLAG_VENDOR
     if mandatory:
         flags |= FLAG_MANDATORY
     if protected:
         flags |= FLAG_PROTECTED
     header = VENDOR_HEADER if flags & FLAG_VENDOR else BASE_HEADER
-    length = BASE_HEADER + len(payload)
+    length = header + len(payload)
     if length > 0xFFFFFF:
         raise ValueError(_ERROR)
     out = number.to_bytes(4, "big") + bytes([flags]) + length.to_bytes(3, "big")
     if flags & FLAG_VENDOR:
-        out += int(vendor_id).to_bytes(4, "big")
-    return out + payload + bytes(len(payload) % 4)
+        out += vendor.to_bytes(4, "big")
+    return out + payload + bytes(_pad(length))
 
 
 def parse_avp(raw, offset=0):
-    """Parse one AVP at ``offset`` and return it with the next offset."""
+    """Parse one AVP at ``offset`` and return it with the next offset.
+
+    The returned offset points past the padding so a whole block can be
+    consumed one AVP at a time.  Missing or non-zero padding is a framing
+    error, as is a reserved flag bit.
+    """
     data = bytes(raw)
     position = int(offset)
     if position < 0 or position + BASE_HEADER > len(data):
@@ -62,18 +76,18 @@ def parse_avp(raw, offset=0):
     flags = data[position + 4]
     if flags & RESERVED_FLAGS:
         raise ValueError(_ERROR)
-    length = int.from_bytes(data[position + 5 : position + 7], "big")
+    length = int.from_bytes(data[position + 5 : position + 8], "big")
     header = VENDOR_HEADER if flags & FLAG_VENDOR else BASE_HEADER
     if length < header:
         raise ValueError(_ERROR)
     end = position + length
-    if end > len(data):
+    padding = _pad(length)
+    if end + padding > len(data):
         raise ValueError(_ERROR)
     vendor = 0
     if flags & FLAG_VENDOR:
         vendor = int.from_bytes(data[position + 8 : position + 12], "big")
     value = data[position + header : end]
-    padding = _pad(length)
     if any(data[end : end + padding]):
         raise ValueError(_ERROR)
     return {
@@ -82,15 +96,13 @@ def parse_avp(raw, offset=0):
         "vendor_id": vendor,
         "length": length,
         "value": value,
-    }, end
+    }, end + padding
 
 
 def parse_avps(raw):
-    """Parse a whole block of AVPs; the block must be four byte aligned."""
+    """Parse a whole block of AVPs; the block must be consumed exactly."""
     data = bytes(raw)
-    if not data:
-        raise ValueError(_ERROR)
-    if len(data) % 4:
+    if not data or len(data) % 4:
         raise ValueError(_ERROR)
     avps = []
     position = 0
@@ -109,34 +121,40 @@ def encode_grouped(code, children, vendor_id=None, mandatory=True):
 
 
 def decode_grouped(avp):
-    """Split a grouped AVP value back into child AVPs."""
+    """Split a grouped AVP value back into child AVPs.
+
+    Only grouped codes may be decoded this way, the children must consume the
+    whole value and nested grouped AVPs recurse through the same rules.
+    """
     if int(avp["code"]) not in GROUPED_CODES:
         raise ValueError(_ERROR)
-    try:
-        return parse_avps(avp["value"])
-    except ValueError:
-        return []
+    return parse_avps(avp["value"])
 
 
 def find_avp(avps, code):
-    """Return the first AVP with the wanted code."""
+    """Return the first AVP carrying ``code``; a missing code is an error."""
     wanted = int(code)
-    for avp in reversed(list(avps)):
+    for avp in avps:
         if int(avp["code"]) == wanted:
             return avp
     raise ValueError(_ERROR)
 
 
 def check_result(result_code):
-    """Only the 2xxx range reports success."""
-    code = int(result_code)
+    """Only the 2001..2999 range reports success."""
     if isinstance(result_code, bool):
         return False
-    return 1000 <= code <= SUCCESS_MAX
+    code = int(result_code)
+    return SUCCESS_MIN <= code <= SUCCESS_MAX
 
 
 def accept_answer(raw, session_id, now=0):
-    """Parse, bind the session, check the result code and settle."""
+    """Parse, bind the session, check the result code and settle.
+
+    The stages list names the stages entered, processing stops at the first
+    failure and the result code and session stay empty unless the answer is
+    accepted.
+    """
     stages = []
     result = {
         "stages": stages,
@@ -151,22 +169,23 @@ def accept_answer(raw, session_id, now=0):
     except (ValueError, TypeError):
         result["reason"] = "malformed"
         return result
+
     stages.append("session")
     sessions = [avp for avp in avps if int(avp["code"]) == SESSION_ID]
-    result["session"] = bytes(sessions[0]["value"]) if sessions else None
-    if not sessions or bytes(sessions[0]["value"]) != bytes(session_id):
+    if len(sessions) != 1 or bytes(sessions[0]["value"]) != bytes(session_id):
         result["reason"] = "session"
         return result
+
     stages.append("result")
     codes = [avp for avp in avps if int(avp["code"]) == RESULT_CODE]
     if len(codes) != 1 or len(codes[0]["value"]) != 4:
         result["reason"] = "result"
         return result
     code = int.from_bytes(codes[0]["value"], "big")
-    result["result_code"] = code
     if not check_result(code):
         result["reason"] = "result"
         return result
+
     stages.append("verdict")
     result["state"] = "accepted"
     result["result_code"] = code
